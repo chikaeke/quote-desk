@@ -35,13 +35,13 @@ def register(family):
     return reg, bold, ital, bi
 
 
-def _img(data, width=None, height=None):
+def _img(data, width=None, height=None, align="CENTER"):
     w, h = PILImage.open(io.BytesIO(data)).size
     if width:
         height = width * h / w
     else:
         width = height * w / h
-    return Image(io.BytesIO(data), width=width, height=height)
+    return Image(io.BytesIO(data), width=width, height=height, hAlign=align)
 
 
 def build_pdf(profile, doc):
@@ -148,7 +148,7 @@ def build_pdf(profile, doc):
         if profile["sign_company"]:
             lower.append(Paragraph("For: " + esc(profile["sign_company"]), s8b))
         if profile.get("signature"):
-            lower += [Spacer(1, 2), _img(profile["signature"], height=34), Spacer(1, 2)]
+            lower += [Spacer(1, 2), _img(profile["signature"], height=34, align="LEFT"), Spacer(1, 2)]
         else:
             lower.append(Spacer(1, 30))
         if profile["signer_name"]:
