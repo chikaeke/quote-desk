@@ -16,6 +16,8 @@ TOTAL_WORDS = re.compile(r"^(total|sub ?total|net|grand total|discount.*|[\d.]+\
 
 def role_of(label):
     t = label.strip().lower()
+    if "description" in t or t in ("product", "products", "goods"):
+        return "desc"
     for role, words in ROLE_WORDS:
         if t in words:
             return role
@@ -109,62 +111,80 @@ def docx_raw(data):
 
 # ---------- interpretation ----------
 
+DATE_RE = (r"\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9},?\s+\d{4}"
+           r"|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}")
+HEADING_RE = re.compile(r"^(proforma\s+invoice|pro-forma\s+invoice|quotation|quote|invoice)\b", re.I)
+TOTAL_LABEL = re.compile(r"total|vat|tax|discount|net|balance|advance|deposit", re.I)
+
+
+def is_date_label(t):
+    return bool(re.search(r"date|valid", t, re.I)) and not re.search(DATE_RE, t) and len(t) < 40
+
+
 def to_doc(lines, table):
     prof = new_profile()
     doc = new_document(prof)
     doc["billing_name"] = doc["billing_addr"] = ""
     notes = []
+    real = [(i, ln) for i, ln in enumerate(lines) if ln != "TABLE"]
+    tbl_at = lines.index("TABLE") if "TABLE" in lines else len(lines)
+    head = [(i, ln) for i, ln in real if i < tbl_at]
 
-    def text(i, col):
-        return " ".join(t for c, t in lines[i] if c == col) if lines[i] != "TABLE" else ""
-
-    idx = {"bill": None, "date": None}
-    for i, ln in enumerate(lines):
-        if ln == "TABLE":
-            continue
-        t = " ".join(x for _, x in ln)
-        up = t.upper()
-        if up.startswith("BILLING ADDRESS") and idx["bill"] is None:
-            idx["bill"] = i
-        elif re.match(r"^(QUOTATION |PROFORMA )?DATE:", up) and idx["date"] is None:
-            idx["date"] = i
-
-    if idx["bill"] is not None:
+    # address blocks: from the billing label until the first date label or heading
+    bill = next((i for i, ln in head if any(re.search(r"billing", t, re.I) for _, t in ln)), None)
+    if bill is not None:
         left, right = [], []
-        for j in range(idx["bill"] + 1, idx["date"] if idx["date"] else len(lines)):
-            if lines[j] == "TABLE":
+        for i, ln in head:
+            if i <= bill:
+                continue
+            cells = [t for _, t in ln]
+            if any(is_date_label(t) or HEADING_RE.match(t) for t in cells):
                 break
-            left += [t for c, t in lines[j] if c == 0]
-            right += [t for c, t in lines[j] if c == 1]
-        left = [x.strip() for x in left if x.strip()]
-        right = [x.strip() for x in right if x.strip()]
+            left += [t for c, t in ln if c == 0]
+            right += [t for c, t in ln if c == 1]
+        left, right = [x.strip() for x in left if x.strip()], [x.strip() for x in right if x.strip()]
         if left:
             doc["billing_name"], doc["billing_addr"] = left[0], "\n".join(left[1:])
-        doc["same_shipping"] = right == left
+        doc["same_shipping"] = right == left or not right
         if right and right != left:
             doc["shipping_name"], doc["shipping_addr"] = right[0], "\n".join(right[1:])
-    if idx["date"] is not None:
-        nxt = lines[idx["date"] + 1]
-        dates = re.findall(r"\d{1,2}/\d{1,2}/\d{4}", " ".join(t for _, t in nxt))
-        if dates:
-            doc["date"] = dates[0]
-        if len(dates) > 1:
-            doc["valid"] = dates[1]
 
-    head_i = None
-    for i, ln in enumerate(lines):
-        if ln == "TABLE":
+    # dates: a label cell, then a date in that cell or just below it in the same column
+    found = {}
+    for pos, (i, ln) in enumerate(head):
+        for col, t in ln:
+            if not is_date_label(t):
+                continue
+            key = "valid" if re.search(r"valid", t, re.I) else "date"
+            m = re.search(DATE_RE, t)
+            if not m and pos + 1 < len(head):
+                for c2, t2 in head[pos + 1][1]:
+                    m = re.search(DATE_RE, t2) if c2 == col else None
+                    if m:
+                        break
+            if m and key not in found:
+                found[key] = m.group(0)
+    doc["date"] = found.get("date", doc["date"])
+    doc["valid"] = found.get("valid", doc["valid"])
+
+    # heading and number
+    for i, ln in head:
+        for _, t in ln:
+            if HEADING_RE.match(t.strip()) and len(t) < 60 and not is_date_label(t):
+                doc["kind"] = "proforma" if re.match(r"pro", t.strip(), re.I) else "quotation"
+                m = re.search(r"NO\s*[:.]?\s*(\w+)", t, re.I)
+                doc["show_number"] = bool(m)
+                if m:
+                    doc["number"] = int(m.group(1)) if m.group(1).isdigit() else m.group(1)
+                break
+        else:
             continue
-        t = " ".join(x for _, x in ln)
-        if re.search(r"PROFORMA INVOICE|QUOTATION|QUOTE", t, re.I) and not re.search(r"DATE|ADDRESS", t, re.I) and len(t) < 60:
-            doc["kind"] = "proforma" if re.search("proforma", t, re.I) else "quotation"
-            m = re.search(r"NO\s*[:.]?\s*(\w+)", t, re.I)
-            doc["show_number"] = bool(m)
-            if m:
-                doc["number"] = int(m.group(1)) if m.group(1).isdigit() else m.group(1)
-            head_i = i
-            break
+        break
+    if re.search(r"invoice", " ".join(t for _, ln in head for _, t in ln), re.I) is None and doc["kind"] == "proforma":
+        doc["kind"] = "quotation"
 
+    # items table
+    saw_vat = False
     if table:
         labels = [l.strip() for l in table["labels"]]
         cols, used = [], {}
@@ -173,36 +193,36 @@ def to_doc(lines, table):
             if role != "text" and role in used:
                 role = "text"
             used[role] = True
-            key = role if role != "text" else f"c{n}"
-            cols.append({"key": key, "label": l or "Column", "role": role})
+            cols.append({"key": role if role != "text" else f"c{n}", "label": l.title() if l.isupper() and l not in ("S/N", "SN", "NO") else (l or "Column"), "role": role})
         if not any(c["role"] == "amount" for c in cols) or not any(c["role"] == "price" for c in cols):
             notes.append("I couldn't find Qty / Unit price / Amount columns, so please check the table.")
         doc["columns"] = cols
-        price_i = next((i for i, c in enumerate(cols) if c["role"] == "price"), len(cols) - 2)
+        item_cols = [k for k, c in enumerate(cols) if c["role"] in ("desc", "qty", "text")]
         for r in table["rows"]:
             r = (r + [""] * len(cols))[:len(cols)]
-            label_cell = next((r[k] for k in range(len(r)) if r[k] and TOTAL_WORDS.match(r[k].strip()) and not r[0].strip().isdigit()), None)
-            if label_cell:
-                m = re.match(r"^([\d.]+)\s*%\s*VAT", label_cell, re.I)
-                if m:
-                    doc["vat_rate"], doc["vat_on"] = m.group(1), True
-                m = re.match(r"^discount\s*([\d.]+)\s*%", label_cell, re.I)
-                if m:
-                    doc["discount_on"], doc["discount_pct"] = True, m.group(1)
-                continue
-            if not any(c.strip() for k, c in enumerate(r) if cols[k]["role"] not in ("sn", "amount")):
+            has_item = any(r[k].strip() for k in item_cols)
+            label = next((x for x in r if TOTAL_LABEL.search(x) and not re.fullmatch(r"[\d,.\s]+", x)), "")
+            if not has_item or (label and not r[0].strip().isdigit() and not any(r[k].strip() for k in item_cols if cols[k]["role"] == "desc")):
+                if label:
+                    m = re.search(r"([\d.]+)\s*%\s*(?:VAT|tax)", label, re.I)
+                    if m:
+                        doc["vat_rate"], saw_vat = m.group(1), True
+                    m = re.search(r"discount\D*([\d.]+)\s*%", label, re.I)
+                    if m:
+                        doc["discount_on"], doc["discount_pct"] = True, m.group(1)
                 continue
             doc["rows"].append({c["key"]: r[k] for k, c in enumerate(cols) if c["role"] not in ("sn", "amount")})
-        if not any(re.search(r"vat", " ".join(x) if isinstance(x, list) else "", re.I) for x in table["rows"]):
-            doc["vat_on"] = False
+        doc["vat_on"] = saw_vat
     else:
         notes.append("I couldn't find an items table, so you'll need to add the items yourself.")
 
-    after = [ln for ln in lines[(lines.index("TABLE") + 1 if "TABLE" in lines else 0):] if ln != "TABLE"]
-    flat = [" ".join(t for _, t in ln) for ln in after]
-    doc["terms_on"] = False
+    # everything below the table: terms, closing paragraph, N:B, sign-off
+    flat = [" ".join(t for _, t in ln) for ln in lines[tbl_at + 1:] if ln != "TABLE"]
+    doc["terms_on"] = doc["thanks_on"] = doc["nb_on"] = False
+    prof["closing"] = "Yours faithfully,"
     for k, t in enumerate(flat):
-        m = re.match(r"^(PAYMENT|BANK|ACCOUNT NAME|ACCOUNT NUMBER)\s*:?\s*(.*)$", t.strip(), re.I)
+        t = t.strip()
+        m = re.match(r"^(PAYMENT|BANK|ACCOUNT NAME|ACCOUNT NUMBER)\s*:?\s*(.*)$", t, re.I)
         if m:
             key, val = m.group(1).upper(), m.group(2).strip()
             doc["terms_on"] = True
@@ -211,25 +231,28 @@ def to_doc(lines, table):
             else:
                 prof[{"BANK": "bank_name", "ACCOUNT NAME": "account_name", "ACCOUNT NUMBER": "account_number"}[key]] = val
         elif re.match(r"^We thank", t, re.I):
-            doc["thanks"] = prof["thanks"] = t.strip()
-            # a wrapped second line belongs to the same paragraph
-            if k + 1 < len(flat) and not re.match(r"^(N:?B|Yours)", flat[k + 1], re.I):
-                doc["thanks"] = prof["thanks"] = (t + " " + flat[k + 1]).strip()
+            nxt = flat[k + 1].strip() if k + 1 < len(flat) else ""
+            if nxt and not re.match(r"^(N:?\s*B|Yours|For)", nxt, re.I):
+                t = t + " " + nxt
+            doc["thanks"] = prof["thanks"] = t
+            doc["thanks_on"] = True
         elif re.match(r"^N:?\s*B:?", t, re.I):
-            prof["nb"] = doc["nb"] = re.sub(r"^N:?\s*B:?\s*", "", t, flags=re.I).strip()
+            body = re.sub(r"^N:?\s*B:?\s*", "", t, flags=re.I).strip()
+            m = re.search(r"[.\s]*(Yours\s+\w+\s*,?)\s*$", body, re.I)
+            if m:
+                prof["closing"] = m.group(1).strip()
+                body = body[:m.start()].strip()
+            prof["nb"] = doc["nb"] = body
             doc["nb_on"] = True
         elif re.match(r"^Yours", t, re.I):
-            prof["closing"] = t.strip()
-            tail = [x for x in flat[k + 1:] if x.strip()]
-            if tail and tail[0].lower().startswith("for"):
-                prof["sign_company"] = re.sub(r"^for:?\s*", "", tail[0], flags=re.I).strip()
-                tail = tail[1:]
+            prof["closing"] = t
+        elif re.match(r"^for\s*:", t, re.I):
+            prof["sign_company"] = re.sub(r"^for\s*:\s*", "", t, flags=re.I).strip()
+            tail = [x.strip() for x in flat[k + 1:] if x.strip()]
             if tail:
-                prof["signer_name"] = tail[0].strip()
+                prof["signer_name"] = tail[0]
             if len(tail) > 1:
-                prof["signer_title"] = tail[1].strip()
-    if not any(re.match(r"^We thank", t, re.I) for t in flat):
-        doc["thanks_on"] = False
+                prof["signer_title"] = tail[1]
     prof["vat_rate"] = doc["vat_rate"]
     prof["company"] = prof["sign_company"]
     prof["counters"][doc["kind"]] = (int(doc["number"]) + 1) if str(doc["number"]).isdigit() else 1

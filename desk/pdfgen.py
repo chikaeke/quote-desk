@@ -1,6 +1,8 @@
 import io
 import os
 
+import pymupdf
+
 from PIL import Image as PILImage
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
@@ -44,7 +46,7 @@ def _img(data, width=None, height=None, align="CENTER"):
     return Image(io.BytesIO(data), width=width, height=height, hAlign=align)
 
 
-def build_pdf(profile, doc):
+def _build(profile, doc, cell_size, pad):
     reg, bold, ital, bi = register(profile["font"])
     page = letter if profile["paper"] == "Letter" else A4
     lm = rm = 44
@@ -56,9 +58,9 @@ def build_pdf(profile, doc):
 
     body, small = st("b", size=10), st("s", size=9)
     label = st("l", size=10, textColor=red)
-    cell = st("c", size=10.5)
-    cellb = st("cb", bold, 10.5)
-    right = st("r", size=10.5, alignment=2)
+    cell = st("c", size=cell_size)
+    cellb = st("cb", bold, cell_size)
+    right = st("r", size=cell_size, alignment=2)
 
     flow = []
     if profile.get("letterhead"):
@@ -116,7 +118,7 @@ def build_pdf(profile, doc):
         ("BOX", (0, 0), (-1, -1), 0.9, colors.black), ("INNERGRID", (0, 0), (-1, nb - 1), 0.9, colors.black),
         ("LINEAFTER", (0, nb), (-2, -1), 0.9, colors.black), ("LINEBELOW", (0, -1), (-1, -1), 0.9, colors.black),
         ("LINEBEFORE", (label_col, nb), (label_col, -1), 0.9, colors.black),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), pad), ("BOTTOMPADDING", (0, 0), (-1, -1), pad),
     ]))
     flow += [t, Spacer(1, 8)]
 
@@ -161,3 +163,13 @@ def build_pdf(profile, doc):
     SimpleDocTemplate(buf, pagesize=page, leftMargin=lm, rightMargin=rm, topMargin=0, bottomMargin=40,
                       title=heading, author=profile["company"]).build(flow)
     return buf.getvalue()
+
+
+def build_pdf(profile, doc):
+    """Try normal spacing first, then tighter, so long item lists still land on one page when they can."""
+    out = None
+    for size, pad in ((10.5, 2), (10, 1.2), (9.5, 0.6), (9, 0.2)):
+        out = _build(profile, doc, size, pad)
+        if out.count(b"/Type /Page\n") <= 1 and len(pymupdf.open(stream=out, filetype="pdf")) == 1:
+            return out
+    return out
