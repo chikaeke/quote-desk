@@ -42,3 +42,28 @@ class LocalStore:
                 d = json.load(f)
             out.append((n, d))
         return out
+
+
+class MemoryStore:
+    """Per-visitor store for the hosted demo: lives in the browser session, so nothing is shared between visitors."""
+
+    def __init__(self, bag):
+        self.bag = bag
+        bag.setdefault("profile", None)
+        bag.setdefault("docs", [])
+
+    def has_profile(self):
+        return self.bag["profile"] is not None
+
+    def load_profile(self):
+        return profile_from_json(profile_to_json(self.bag["profile"])) if self.bag["profile"] else new_profile()
+
+    def save_profile(self, p):
+        self.bag["profile"] = profile_from_json(profile_to_json(p))
+
+    def save_doc(self, doc):
+        import copy
+        self.bag["docs"].insert(0, (f"{doc['kind']}-{len(self.bag['docs'])}", copy.deepcopy(doc)))
+
+    def list_docs(self):
+        return list(self.bag["docs"])
