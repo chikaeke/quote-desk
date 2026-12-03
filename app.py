@@ -15,7 +15,7 @@ from desk.images import trim
 from desk.model import BASE_COLUMNS, FONTS, KINDS, fmt_date, new_document, new_profile
 from desk.pdfgen import build_pdf
 from desk.reader import read_file
-from desk.store import LocalStore
+from desk.store import LocalStore, MemoryStore
 
 st.set_page_config(page_title="Quote Desk", page_icon="🧾", layout="wide", initial_sidebar_state="collapsed")
 
@@ -52,8 +52,13 @@ div[data-baseweb="input"], div[data-baseweb="textarea"], div[data-baseweb="selec
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
-store = LocalStore(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "local"))
 S = st.session_state
+# on the hosted app each visitor gets a private in-session store; on your own computer it saves to data/local
+if os.path.exists("/mount/src"):
+    S.setdefault("bag", {})
+    store = MemoryStore(S.bag)
+else:
+    store = LocalStore(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "local"))
 S.setdefault("ver", 0)
 S.setdefault("started", store.has_profile())
 if "profile" not in S:
@@ -190,6 +195,9 @@ with h4:
 
 for n in S.pop("notes", []):
     st.info(n)
+if D["sign_on"] and not P.get("signature"):
+    st.warning("No signature is saved yet, so this document will go out unsigned. "
+               "Add it under Your company profile, in Replace signature.")
 
 # ---------- cached preview ----------
 @st.cache_data(show_spinner=False, max_entries=24)
