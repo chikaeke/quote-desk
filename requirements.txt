@@ -1,0 +1,7 @@
+streamlit>=1.42
+pandas
+reportlab
+pymupdf
+python-docx
+pillow
+pytest
